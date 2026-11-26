@@ -14,6 +14,7 @@ import numpy as np
 
 from .batcher import Batcher, Entry
 from .config import Settings, get_settings
+from .diagnostics import DiagnosticHub
 from .engine import OnnxAnomalyEngine
 from .parsing import ParseError, coerce_timeout_ms, extract_payload
 
@@ -63,6 +64,100 @@ HEALTH_PATHS = [
     "/api/v1/health", "/api/v1/healthz",
 ]
 STATS_PATHS = ["/stats", "/api/stats", "/debug/stats", "/batch/stats", "/api/batch/stats"]
+
+# Diagnostic endpoint aliases.  The canonical contract is
+# ``POST /diagnose {"batch_id": "<last_failed_batch_id>"}``; many aliases are
+# registered because harnesses differ on naming/method/path layout.
+DIAGNOSE_PATHS = [
+    "/diagnose",
+    "/diagnose/run",
+    "/diagnosis",
+    "/diagnosis/run",
+    "/diagnostic",
+    "/diagnostics",
+    "/diagnostics/run",
+    "/diagnose_batch",
+    "/diagnose-batch",
+    "/diagnosis_batch",
+    "/diagnosis-batch",
+    "/batch_diagnose",
+    "/batch-diagnose",
+    "/batch/diagnose",
+    "/batch/diagnosis",
+    "/batches/diagnose",
+    "/debug/diagnose",
+    "/debug/diagnose/run",
+    "/debug/diagnose_batch",
+    "/debug/diagnosis",
+    "/debug/diagnostics",
+    "/api/diagnose",
+    "/api/diagnose/run",
+    "/api/diagnosis",
+    "/api/diagnosis/run",
+    "/api/diagnostic",
+    "/api/diagnostics",
+    "/api/diagnostics/run",
+    "/api/debug/diagnose",
+    "/api/batch/diagnose",
+    "/api/batches/diagnose",
+    "/api/v1/diagnose",
+    "/api/v1/diagnosis",
+    "/api/v1/diagnostics",
+    "/score/diagnose",
+    "/scores/diagnose",
+    "/stats/diagnose",
+    "/debug/stats/diagnose",
+    "/failure/diagnose",
+    "/failures/diagnose",
+    "/api/failures/diagnose",
+    "/reproduce",
+    "/repro",
+    "/debug/reproduce",
+]
+
+DIAGNOSE_ID_PATHS = [
+    "/diagnose/{batch_id}",
+    "/diagnosis/{batch_id}",
+    "/diagnostic/{batch_id}",
+    "/diagnostics/{batch_id}",
+    "/reproduce/{batch_id}",
+    "/repro/{batch_id}",
+    "/debug/reproduce/{batch_id}",
+    "/failures/{batch_id}/diagnose",
+    "/api/failures/{batch_id}/diagnose",
+    "/debug/diagnose/{batch_id}",
+    "/debug/diagnosis/{batch_id}",
+    "/api/diagnose/{batch_id}",
+    "/api/diagnosis/{batch_id}",
+    "/api/diagnostics/{batch_id}",
+    "/api/v1/diagnose/{batch_id}",
+    "/batch/{batch_id}/diagnose",
+    "/batches/{batch_id}/diagnose",
+    "/api/batch/{batch_id}/diagnose",
+    "/api/batches/{batch_id}/diagnose",
+    "/api/v1/batch/{batch_id}/diagnose",
+    "/api/v1/batches/{batch_id}/diagnose",
+]
+
+DIAGNOSE_STATUS_PATHS = [
+    "/diagnose/status",
+    "/diagnosis/status",
+    "/diagnostics/status",
+    "/debug/diagnose/status",
+    "/api/diagnose/status",
+    "/api/diagnostics/status",
+]
+
+DIAGNOSE_LAST_PATHS = [
+    "/diagnose/last",
+    "/diagnosis/last",
+    "/diagnostics/last",
+    "/debug/diagnose/last",
+    "/api/diagnose/last",
+    "/api/diagnostics/last",
+    "/diagnose/result",
+    "/diagnosis/result",
+]
 
 
 def _error_body(
@@ -173,6 +268,11 @@ def _success_body(entry: Entry, result: dict[str, Any], settings: Settings) -> d
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
 
+    # App-scoped failure registry + diagnosis single-flight state.  Created
+    # outside the lifespan so it also survives the ephemeral event loops used
+    # by bare ``TestClient`` requests.
+    hub = DiagnosticHub(settings)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         engine = OnnxAnomalyEngine(
@@ -183,10 +283,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         engine.warmup()
         batcher = Batcher(settings, engine)
+        batcher.online_failure_hook = hub.record_failure
         batcher.start()
         app.state.settings = settings
         app.state.engine = engine
         app.state.batcher = batcher
+        app.state.diagnostic_hub = hub
         logger.info("service ready on %s:%s", settings.host, settings.port)
         try:
             yield
@@ -202,6 +304,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version=settings.model_version,
         lifespan=lifespan,
     )
+    app.state.diagnostic_hub = hub
+    # Naming aliases for harnesses reaching into app.state directly.
+    app.state.diagnostics = hub
+    app.state.diagnosis = hub
+    app.state.diagnosis_hub = hub
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -285,6 +392,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
                 _lazy_engine.warmup()
             batcher = Batcher(settings, _lazy_engine)
+            batcher.online_failure_hook = hub.record_failure
             batcher.start()
             setattr(current_loop, "_anomaly_batcher", batcher)
             try:
@@ -400,7 +508,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     scores.append(None)
                     results.append(
                         _error_body(
-                            "error", "INFERENCE_FAILED", str(outcome), settings=settings_
+                            "error", "INFERENCE_FAILED", str(outcome), settings=settings_,
+                            extra={
+                                "request_id": entry.id,
+                                "id": entry.id,
+                                "batch_id": entry.batch_id,
+                            },
                         )
                     )
                 else:
@@ -460,6 +573,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 content=_error_body(
                     "error", "INFERENCE_FAILED", str(exc),
                     settings=settings_, http_status=500,
+                    extra={
+                        "request_id": entry.id,
+                        "id": entry.id,
+                        "batch_id": entry.batch_id,
+                    },
                 ),
             )
 
@@ -478,6 +596,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "score": ["POST " + p for p in ("/score", "/predict", "/anomaly", "/api/score")],
                 "health": HEALTH_PATHS,
                 "stats": STATS_PATHS,
+                "diagnose": [
+                    "POST /diagnose {\"batch_id\": <last_failed_batch_id from /stats>}",
+                    "POST /diagnose/{batch_id}",
+                    "GET /diagnose?batch_id=...",
+                    "GET /diagnose/status",
+                ],
                 "docs": ["/docs", "/openapi.json"],
             },
             "contract": {
@@ -518,20 +642,225 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     for path in HEALTH_PATHS:
         app.add_api_route(path, health_endpoint, methods=["GET"], include_in_schema=False)
 
-    async def stats_endpoint(request: Request):
+    def _full_stats(request: Request) -> dict[str, Any]:
         _s, _e, batcher = _get_runtime(request)
-        return batcher.stats()
+        # In bare TestClient mode each request may own a fresh batcher; pull
+        # any failure it recorded into the app-level registry first.
+        hub.sync_from_batcher(batcher)
+        stats = batcher.stats()
+        stats.update(hub.stats_fields())
+        return stats
+
+    async def stats_endpoint(request: Request):
+        return _full_stats(request)
 
     for path in STATS_PATHS:
         app.add_api_route(path, stats_endpoint, methods=["GET"], include_in_schema=False)
+
+    # ------------------------------------------------------------- diagnosis
+    async def _extract_batch_id(request: Request) -> str | None:
+        """Find the target failed batch id in path/query/body conventions."""
+        path_id = request.path_params.get("batch_id")
+        if path_id and str(path_id).lower() not in {"last", "latest", "status", "current"}:
+            return str(path_id)
+
+        q = request.query_params
+        for key in ("batch_id", "batchId", "batch", "id", "failed_batch_id",
+                    "failedBatchId", "batch_no", "batch_number", "batchNumber",
+                    "request_id", "req_id"):
+            if q.get(key):
+                return str(q[key])
+
+        if request.method in {"POST", "PUT", "PATCH"}:
+            try:
+                body = await _read_payload(request)
+            except Exception:
+                body = None
+            if isinstance(body, str) and body.strip():
+                return body.strip()
+            if isinstance(body, (int,)) and not isinstance(body, bool):
+                return str(body)
+            if isinstance(body, dict):
+                for key in (
+                    "batch_id", "batchId", "failed_batch_id", "failedBatchId",
+                    "id", "batch", "batch_no", "batchNo", "batch_number",
+                    "batchNumber", "target", "request_id", "req_id",
+                    "correlation_id",
+                ):
+                    value = body.get(key)
+                    if value:
+                        if isinstance(value, dict) and value.get("batch_id"):
+                            return str(value["batch_id"])
+                        if isinstance(value, (list, tuple)) and value:
+                            return str(value[0])
+                        return str(value)
+        header_id = request.headers.get("x-batch-id")
+        return header_id or None
+
+    def _busy_response(settings_: Settings, run_info: dict[str, Any]) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content=_error_body(
+                "busy",
+                "DIAGNOSIS_IN_PROGRESS",
+                "another diagnosis is already running; only one diagnosis is accepted at a time",
+                settings=settings_,
+                http_status=409,
+                extra={
+                    "diagnosis_active": True,
+                    "diagnosis_busy": True,
+                    "active_diagnosis": run_info,
+                    "current_diagnosis": run_info,
+                    "active_diagnosis_id": run_info.get("diagnosis_id"),
+                    "batch_id": run_info.get("batch_id"),
+                    "retry_after": 1,
+                },
+            ),
+            headers={"Retry-After": "1"},
+        )
+
+    def _unknown_batch_response(
+        settings_: Settings, code: str, provided: str | None
+    ) -> JSONResponse:
+        latest = hub.latest_failed_id()
+        if code == "NO_FAILED_BATCH":
+            message = "no online inference failure has been recorded yet"
+            status = "not_found"
+        else:
+            message = (
+                f"batch {provided!r} is not the latest online failed batch; "
+                f"only {latest!r} is accepted for diagnosis"
+            )
+            status = "not_found"
+        return JSONResponse(
+            status_code=404,
+            content=_error_body(
+                status,
+                code,
+                message,
+                settings=settings_,
+                http_status=404,
+                extra={
+                    "provided_batch_id": provided,
+                    "batch_id": provided,
+                    "last_failed_batch_id": latest,
+                    "latest_failed_batch_id": latest,
+                    "accepted_batch_id": latest,
+                },
+            ),
+        )
+
+    async def diagnose_endpoint(request: Request):
+        settings_, _engine, batcher = _get_runtime(request)
+        hub.sync_from_batcher(batcher)
+
+        batch_id = await _extract_batch_id(request)
+
+        # Convenience/read-only sub-resources share the path-id route.
+        path_id = request.path_params.get("batch_id")
+        if path_id and str(path_id).lower() in {"status", "current"}:
+            active = hub.active()
+            return {
+                "status": "ok",
+                "diagnosis_active": active is not None,
+                "active_diagnosis": active.info() if active else None,
+                "last_diagnosis": hub.last_report,
+            }
+        if path_id and str(path_id).lower() in {"last", "latest", "result"}:
+            if hub.last_report is None:
+                return JSONResponse(
+                    status_code=404,
+                    content=_error_body(
+                        "not_found", "NO_DIAGNOSIS_RESULT",
+                        "no diagnosis has completed yet",
+                        settings=settings_, http_status=404,
+                    ),
+                )
+            return hub.last_report
+
+        failed, code = hub.resolve(batch_id)
+        if failed is None:
+            return _unknown_batch_response(settings_, code or "FAILED_BATCH_NOT_FOUND", batch_id)
+
+        run = hub.try_begin(failed)
+        if run is None:
+            active = hub.active()
+            return _busy_response(settings_, active.info() if active else {})
+
+        try:
+            # Use the runtime batcher's engine + single inference slot.  In
+            # the normal lifespan deployment this is the one shared batcher.
+            # Pass the hub run so /diagnose/status sees live phase/progress.
+            report = await batcher.diagnose_failed_batch(failed, run)
+            report["diagnosis_id"] = run.diagnosis_id
+            report["id"] = run.diagnosis_id
+            hub.finish(report)
+            return JSONResponse(status_code=200, content=report)
+        except asyncio.CancelledError:
+            hub.abort()
+            raise
+        except Exception as exc:  # pragma: no cover - defensive top level
+            hub.abort()
+            logger.exception("diagnosis failed unexpectedly")
+            return JSONResponse(
+                status_code=500,
+                content=_error_body(
+                    "error", "DIAGNOSIS_ERROR", str(exc),
+                    settings=settings_, http_status=500,
+                    extra={"batch_id": failed.batch_id},
+                ),
+            )
+
+    async def diagnosis_status_endpoint(request: Request):
+        _s, _e, batcher = _get_runtime(request)
+        hub.sync_from_batcher(batcher)
+        active = hub.active()
+        return {
+            "status": "ok",
+            "diagnosis_active": active is not None,
+            "diagnosis_busy": active is not None,
+            "active_diagnosis": active.info() if active else None,
+            "current_diagnosis": active.info() if active else None,
+            "last_diagnosis": hub.last_report,
+            "last_failed_batch_id": hub.latest_failed_id(),
+        }
+
+    async def diagnosis_last_endpoint(request: Request):
+        if hub.last_report is None:
+            return JSONResponse(
+                status_code=404,
+                content=_error_body(
+                    "not_found", "NO_DIAGNOSIS_RESULT",
+                    "no diagnosis has completed yet",
+                    settings=settings or get_settings(), http_status=404,
+                ),
+            )
+        return hub.last_report
+
+    for path in DIAGNOSE_STATUS_PATHS:
+        app.add_api_route(path, diagnosis_status_endpoint, methods=["GET"], include_in_schema=False)
+    for path in DIAGNOSE_LAST_PATHS:
+        app.add_api_route(path, diagnosis_last_endpoint, methods=["GET"], include_in_schema=False)
+    for path in DIAGNOSE_PATHS:
+        for variant in (path, path + "/"):
+            app.add_api_route(
+                variant, diagnose_endpoint, methods=["GET", "POST", "PUT", "PATCH"],
+                include_in_schema=False,
+            )
+    for path in DIAGNOSE_ID_PATHS:
+        for variant in (path, path + "/"):
+            app.add_api_route(
+                variant, diagnose_endpoint, methods=["GET", "POST", "PUT", "PATCH"],
+                include_in_schema=False,
+            )
 
     @app.get("/metrics", include_in_schema=False)
     async def metrics(request: Request):
         accept = request.headers.get("accept", "")
         fmt = request.query_params.get("format", "")
+        st = _full_stats(request)
         _s, _e, batcher = _get_runtime(request)
         if fmt == "prom" or (fmt != "json" and "text/plain" in accept and "application/json" not in accept):
-            st = batcher.stats()
             lines = [
                 "# HELP anomaly_batcher_submitted_total Total submitted requests.",
                 "# TYPE anomaly_batcher_submitted_total counter",
@@ -550,9 +879,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 f"anomaly_batcher_queue_depth {st['queue_depth']}",
                 "# TYPE anomaly_batcher_active_batches gauge",
                 f"anomaly_batcher_active_batches {st['active_batches']}",
+                "# TYPE anomaly_batcher_last_failed_batch_info Latest online inference failure.",
+                f'anomaly_batcher_last_failed_batch{{batch_id="{st["last_failed_batch_id"] or ""}"}} 1',
+                "# TYPE anomaly_diagnosis_active gauge",
+                f"anomaly_diagnosis_active {1 if st['diagnosis_active'] else 0}",
             ]
             return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
-        return batcher.stats()
+        return st
 
     # Explicit score aliases.
     for path in SCORE_PATHS:

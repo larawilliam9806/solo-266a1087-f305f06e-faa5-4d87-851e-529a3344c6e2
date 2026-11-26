@@ -121,8 +121,55 @@ pytest -q
 ### `GET /stats`（及 `/metrics`、`/api/stats`、`/debug/stats`）
 
 返回合批器内部计数与最近批次（批次号、大小、各序列长度、补齐后元素数、
-预算、耗时、批内到期数等）。`/metrics` 按 `Accept` 头或 `?format=prom`
+预算、耗时、批内到期数等）。最近一次**线上推理失败**的批号同时显示在
+
+- `last_failed_batch_id`（另有 `last_failure_batch_id` /
+  `latest_failed_batch_id` / `failures.last_batch_id` 等别名），
+- `last_failed_batch` / `last_failure`（含 `request_ids`、`lengths`、
+  `timed_out_request_ids`、`error` 的记录），
+- `failed_batches` / `recent_failures`（最近失败批次历史）。
+
+`/metrics` 按 `Accept` 头或 `?format=prom`
 额外提供 Prometheus 文本格式。
+
+### 故障诊断接口 `POST /diagnose`（别名 `/diagnosis`、`/diagnostics`、`/debug/diagnose`、`/api/diagnose` 等）
+
+值班员用 `/stats` 里的 `last_failed_batch_id` 发起诊断：
+
+```bash
+BID=$(curl -s http://localhost:8000/stats | python3 -c 'import sys,json;print(json.load(sys.stdin)["last_failed_batch_id"])')
+curl -X POST http://localhost:8000/diagnose \
+  -H 'Content-Type: application/json' \
+  -d "{\"batch_id\":\"$BID\"}"
+# 也支持 POST /diagnose/<batch_id>、GET /diagnose?batch_id=...、{"batchId": ...}
+```
+
+契约：
+
+- **只受理最近一次线上失败批号**（即 `/stats` 当前显示的那个）；未知/其他
+  批号返回 `404`（`FAILED_BATCH_NOT_FOUND` / `FAILED_BATCH_NOT_DIAGNOSABLE`）；
+  尚无失败批次返回 `404 NO_FAILED_BATCH`；不带批号时默认诊断最近一次。
+- **同一时间只受理一个诊断**：已有诊断在跑时返回 `409 DIAGNOSIS_IN_PROGRESS`，
+  body 内含 `diagnosis_active` / `active_diagnosis`。
+- 受理时即**快照原批全部采样与请求号（原顺序）**，批内已经超时的采样也
+  一并保留并重跑；之后线上出现新的失败批次不影响已受理诊断使用的样本。
+- 先用全部采样按原顺序**整批重跑**：
+  - 整批跑通 → `reproduced=false`、`verdict="not_reproduced"`，报告**未复现**；
+  - 整批仍报错 → 再**逐条单跑**，`items`（别名 `results` /
+    `individual_runs` / `single_runs` …）按原顺序给出每条的
+    `request_id` 与 `success`/`ok`（及 `status`、错误信息）。
+- 逐条单跑全部成功时：`batch_only=true`、
+  `only_reproduced_in_batch=true`，`note`/`message` 注明
+  “**本次仅在合批时复现**”（`verdict="batch_only_reproduced"`）；
+  若仍有单条失败，则 `batch_only=false`、
+  `verdict="reproduced_on_single"`，并列出 `failed_request_ids`。
+- 诊断推理与线上评分**共用同一个单推理槽**（同一把 `asyncio` 槽锁，
+  `/stats` 的 `single_inference_slot` / `peak_concurrent_batches ≤ 1`）。
+- **每次执行诊断推理前**，若仍有未超时的线上请求在排队，会先按原有
+  窗口/合批/截止时间规则把这些线上评分处理完，再执行该次诊断推理。
+
+辅助只读入口：`GET /diagnose/status`（当前诊断与最近一次报告）、
+`GET /diagnose/last`（最近一次诊断报告）。
 
 ---
 

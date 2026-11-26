@@ -33,6 +33,7 @@ from typing import Any
 import numpy as np
 
 from .config import Settings
+from .diagnostics import FailedBatch, run_diagnosis
 from .engine import OnnxAnomalyEngine
 
 logger = logging.getLogger("anomaly_batcher.core")
@@ -80,6 +81,8 @@ class BatchRecord:
     duration_ms: float
     request_ids: list[str] = field(default_factory=list)
     expired_inside: int = 0
+    ok: bool = True
+    error: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +96,10 @@ class BatchRecord:
             "duration_ms": round(self.duration_ms, 3),
             "request_ids": list(self.request_ids),
             "expired_inside": self.expired_inside,
+            "ok": self.ok,
+            "success": self.ok,
+            "failed": not self.ok,
+            "error": self.error,
         }
 
 
@@ -109,7 +116,16 @@ class Batcher:
 
         self.active_batches = 0
         self.peak_concurrent_batches = 0
+        # Process-wide single inference slot shared by online scoring and
+        # diagnostic reruns.  The batcher worker is already single-flight, but
+        # diagnostics run on the same loop and must take the same lock so an
+        # engine.infer call for a diagnosis can never overlap an online one.
+        self.inference_slot = asyncio.Lock()
+        self.active_inferences = 0
+        self.peak_active_inferences = 0
+        self.total_diagnostic_inferences = 0
         self.total_batches = 0
+        self.total_online_batches = 0
         self.total_items_inferred = 0
         self.timeouts_queued = 0
         self.timeouts_running = 0
@@ -120,6 +136,14 @@ class Batcher:
         self.failed = 0
         self.recent_batches: deque[BatchRecord] = deque(maxlen=100)
         self.last_batch: BatchRecord | None = None
+
+        # Online inference-failure snapshots (used by the diagnosis API).
+        self.last_failed_batch: FailedBatch | None = None
+        self.last_failed_batch_id: str | None = None
+        self.failed_batches: deque[FailedBatch] = deque(maxlen=50)
+        # Optional callback ``FailedBatch -> None`` wired to the app-level hub
+        # so failure state survives ephemeral per-loop batchers.
+        self.online_failure_hook: Any | None = None
         self.started_wall = time.time()
 
     # ------------------------------------------------------------------ lifecycle
@@ -218,6 +242,174 @@ class Batcher:
                 )
         # state == done: result landed before/at cancellation; nothing to do.
 
+    # ------------------------------------------------------------------ slot
+    async def _dispatch_engine_infer(self, rows: list[np.ndarray]) -> Any:
+        """Call ``engine.infer`` without blocking the loop.
+
+        Supports the normal synchronous engine as well as async fakes that
+        tests may substitute.
+        """
+        infer_fn = self.engine.infer
+        if asyncio.iscoroutinefunction(infer_fn):
+            return await infer_fn(rows)
+        result = await asyncio.get_running_loop().run_in_executor(None, infer_fn, rows)
+        if hasattr(result, "__await__"):
+            result = await result
+        return result
+
+    async def infer_under_slot(self, rows: list[np.ndarray]) -> Any:
+        """Run one engine inference while holding the single inference slot."""
+        async with self.inference_slot:
+            self.active_inferences += 1
+            self.active_batches += 1
+            self.peak_active_inferences = max(
+                self.peak_active_inferences, self.active_inferences
+            )
+            self.peak_concurrent_batches = max(
+                self.peak_concurrent_batches, self.active_batches
+            )
+            try:
+                return await self._dispatch_engine_infer(rows)
+            finally:
+                self.active_batches -= 1
+                self.active_inferences -= 1
+
+    def _live_queued_entries(self) -> list[Entry]:
+        """Entries currently queued with a non-expired deadline."""
+        now = asyncio.get_running_loop().time()
+        live: list[Entry] = []
+        for entry in list(self._queue):
+            if entry.state == "timeout" or not entry.client_alive:
+                continue
+            if entry.deadline_reported or entry.deadline <= now:
+                continue
+            if entry.state != "queued":
+                continue
+            live.append(entry)
+        return live
+
+    async def yield_to_online_requests(self) -> int:
+        """Let currently queued, non-timed-out online requests be scored first.
+
+        Captures the live queued entries at this instant and waits for them to
+        settle through the normal worker/window/packing rules.  Returns the
+        number of entries yielded to.  Entries that expire while waiting are
+        handled by the standard timeout path and never reach the model.
+        """
+        # Without a live worker there is nobody to process the queue; do not
+        # hang (unit tests may construct a Batcher without start()).
+        if self._worker is None or self._worker.done():
+            return 0
+        live = self._live_queued_entries()
+        if not live:
+            return 0
+        logger.info(
+            "diagnostic inference yielding first to %d queued online request(s)",
+            len(live),
+        )
+
+        async def _settle(entry: Entry) -> None:
+            try:
+                await self.wait(entry)
+            except asyncio.TimeoutError:
+                pass
+            except Exception:
+                # Online inference failure is delivered via the entry future;
+                # the diagnosis only needs the slot/ordering guarantee.
+                pass
+
+        await asyncio.gather(*(_settle(e) for e in live), return_exceptions=True)
+        return len(live)
+
+    async def diagnostic_infer(self, rows: list[np.ndarray]) -> Any:
+        """One diagnostic inference: online queue priority, then shared slot."""
+        await self.yield_to_online_requests()
+        self.total_diagnostic_inferences += 1
+        return await self.infer_under_slot(rows)
+
+    # ------------------------------------------------------- failure records
+    def record_online_failure(
+        self,
+        batch_id: str,
+        batch: list[Entry],
+        exc: BaseException,
+        duration_ms: float = 0.0,
+        padded_elements: int | None = None,
+    ) -> FailedBatch:
+        timed_out_ids = [
+            e.id
+            for e in batch
+            if e.timed_out_while_running or not e.client_alive or e.deadline_reported
+        ]
+        failed = FailedBatch(
+            batch_id=batch_id,
+            request_ids=[e.id for e in batch],
+            samples=[e.values.copy() for e in batch],
+            lengths=[e.length for e in batch],
+            timed_out_request_ids=timed_out_ids,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        self.last_failed_batch = failed
+        self.last_failed_batch_id = batch_id
+        self.failed_batches.append(failed)
+        if self.online_failure_hook is not None:
+            try:
+                self.online_failure_hook(failed)
+            except Exception:  # pragma: no cover - observability only
+                logger.exception("online failure hook raised")
+
+        max_len = max((e.length for e in batch), default=0)
+        record = BatchRecord(
+            batch_id=batch_id,
+            size=len(batch),
+            lengths=[e.length for e in batch],
+            max_length=max_len,
+            padded_elements=(
+                padded_elements
+                if padded_elements is not None
+                else len(batch) * max_len
+            ),
+            actual_elements=sum(e.length for e in batch),
+            budget=self.settings.max_elements,
+            duration_ms=duration_ms,
+            request_ids=[e.id for e in batch],
+            expired_inside=len(timed_out_ids),
+            ok=False,
+            error=failed.error,
+        )
+        self.last_batch = record
+        self.recent_batches.append(record)
+        return failed
+
+    async def diagnose_failed_batch(
+        self, failed: FailedBatch, run: Any | None = None
+    ) -> dict[str, Any]:
+        """Execute the diagnosis plan against this batcher's slot/engine."""
+        return await run_diagnosis(self, failed, run)
+
+    async def diagnose(self, batch_id: str | None = None) -> dict[str, Any]:
+        """Resolve an online failed batch on this batcher and diagnose it."""
+        failed = self.last_failed_batch
+        if batch_id is not None and (
+            failed is None or failed.batch_id != str(batch_id)
+        ):
+            for candidate in reversed(self.failed_batches):
+                if candidate.batch_id == str(batch_id):
+                    failed = candidate
+                    break
+        if failed is None:
+            raise KeyError(batch_id or "last_failed_batch")
+        return await run_diagnosis(self, failed)
+
+    async def diagnose_last_failure(self) -> dict[str, Any]:
+        """Diagnose the most recent online failed batch."""
+        if self.last_failed_batch is None:
+            raise KeyError("last_failed_batch")
+        return await run_diagnosis(self, self.last_failed_batch)
+
+    def get_last_failed_batch(self) -> FailedBatch | None:
+        return self.last_failed_batch
+
     # ------------------------------------------------------------------ packing
     def _fits(self, count: int, current_max: int, current_sum: int, length: int) -> bool:
         s = self.settings
@@ -301,25 +493,30 @@ class Batcher:
                     e.batch_id = batch_id
                     e.started_at = loop.time()
 
-                self.active_batches += 1
-                self.peak_concurrent_batches = max(
-                    self.peak_concurrent_batches, self.active_batches
-                )
                 t0 = loop.time()
                 try:
                     rows = [e.values for e in batch]
-                    results = await loop.run_in_executor(None, self.engine.infer, rows)
+                    # Shared single inference slot (diagnostics take the same
+                    # lock); active_batches accounting lives inside the helper.
+                    results = await self.infer_under_slot(rows)
                 except Exception as exc:  # inference failure
+                    duration_ms = (loop.time() - t0) * 1000.0
                     logger.exception("batch %s inference failed", batch_id)
                     self.failed += len(batch)
+                    self.total_online_batches += 1
+                    self.record_online_failure(
+                        batch_id,
+                        batch,
+                        exc,
+                        duration_ms=duration_ms,
+                        padded_elements=padded_elements,
+                    )
                     for entry in batch:
                         entry.state = "failed"
                         entry.error = str(exc)
                         if not entry.future.done():
                             entry.future.set_exception(exc)
                     continue
-                finally:
-                    self.active_batches -= 1
 
                 duration_ms = (loop.time() - t0) * 1000.0
                 expired_inside = 0
@@ -349,6 +546,7 @@ class Batcher:
                     expired_inside=expired_inside,
                 )
                 self.total_batches += 1
+                self.total_online_batches += 1
                 self.total_items_inferred += len(batch)
                 self.last_batch = record
                 self.recent_batches.append(record)
@@ -375,8 +573,14 @@ class Batcher:
             "active_batches": self.active_batches,
             "inference_active": self.active_batches > 0,
             "busy": self.active_batches > 0,
+            "inference_slot_busy": self.inference_slot.locked(),
+            "slot_active": self.active_inferences > 0,
+            "active_inferences": self.active_inferences,
+            "peak_active_inferences": self.peak_active_inferences,
             "peak_concurrent_batches": self.peak_concurrent_batches,
             "one_batch_at_a_time": self.peak_concurrent_batches <= 1,
+            "single_inference_slot": True,
+            "diagnostic_inferences": self.total_diagnostic_inferences,
             "submitted": self.submitted,
             "accepted": self.submitted,
             "completed": self.completed,
@@ -398,5 +602,16 @@ class Batcher:
             "max_elements": self.settings.max_elements,
             "last_batch": self.last_batch.as_dict() if self.last_batch else None,
             "recent_batches": [b.as_dict() for b in reversed(self.recent_batches)],
+            "last_failed_batch_id": self.last_failed_batch_id,
+            "last_failure_batch_id": self.last_failed_batch_id,
+            "last_failed_batch": (
+                self.last_failed_batch.summary_dict() if self.last_failed_batch else None
+            ),
+            "last_failure": (
+                self.last_failed_batch.summary_dict() if self.last_failed_batch else None
+            ),
+            "failed_batches": [
+                f.summary_dict() for f in reversed(self.failed_batches)
+            ],
             "config": self.settings.public(),
         }
